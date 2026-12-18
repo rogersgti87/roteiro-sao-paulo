@@ -219,7 +219,7 @@ async function saveCloudPlan(){
 function openAccount(){
  if(!cloudConfigured){
   el('modalTitle').textContent='Ativar salvamento na nuvem';
-  el('modalcontent').innerHTML='<div class="videoempty"><b>O site ainda não está conectado a um banco de dados.</b><p>Já preparei a integração com Supabase/PostgreSQL. Falta criar o projeto e informar a URL e a chave pública do Supabase no arquivo <code>config.js</code>.</p><p>1. Crie um projeto gratuito em <a href="https://supabase.com/dashboard" target="_blank" rel="noopener">supabase.com/dashboard</a>.<br>2. Execute o SQL de <code>supabase/schema.sql</code> no SQL Editor.<br>3. Copie a Project URL e a chave publishable (ou anon) para <code>config.js</code> no GitHub.<br>4. Publique novamente. Não use a chave <code>service_role</code> no site.</p><a class="btn primary" href="https://github.com/rogersgti87/roteiro-sao-paulo/blob/main/config.js" target="_blank" rel="noopener">Abrir config.js no GitHub ↗</a> <a class="btn" href="https://github.com/rogersgti87/roteiro-sao-paulo/blob/main/supabase/schema.sql" target="_blank" rel="noopener">Ver SQL do banco ↗</a></div>';
+  el('modalcontent').innerHTML='<div class="videoempty"><b>O site ainda não está conectado a um banco de dados.</b><p>Já preparei a integração com Supabase/PostgreSQL. Falta criar o projeto e informar a URL e a chave pública do Supabase no arquivo <code>config.js</code>.</p><p>1. Crie um projeto gratuito em <a href="https://supabase.com/dashboard" target="_blank" rel="noopener">supabase.com/dashboard</a>.<br>2. Execute o SQL de <code>supabase/schema.sql</code> no SQL Editor.<br>3. Copie a Project URL e a chave publishable (ou anon) para <code>config.js</code> no GitHub.<br>4. Publique novamente. Não use a chave <code>service_role</code> no site.</p><a class="btn primary" href="https://github.com/rogersgti87/roteiro-sao-paulo/blob/main/config.js" target="_blank" rel="noopener">Abrir config.js no GitHub ↗</a> <a class="btn" href="https://github.com/rogersgti87/roteiro-sao-paulo/blob/main/supabase/schema.sql" target="_blank" rel="noopener">Ver SQL do banco ↗</a> <a class="btn" href="https://github.com/rogersgti87/roteiro-sao-paulo/blob/main/SUPABASE_SETUP.md" target="_blank" rel="noopener">Guia passo a passo ↗</a></div>';
   showModal();return;
  }
  el('modalTitle').textContent='Conta e banco de dados';
@@ -272,7 +272,7 @@ function renderSearchResults(){
   const name=r.name||((r.display_name||'').split(',')[0])||'Local sem nome';
   const type=(r.type||r.class||'ponto de interesse').replace(/_/g,' ');
   const address=r.display_name||'Endereço não informado';
-  const duplicate=state.items.some(p=>p.externalRef==='osm:'+r.osm_type+':'+r.osm_id);
+  const normalizedName=name.trim().toLocaleLowerCase('pt-BR');const duplicate=state.items.some(p=>p.externalRef==='osm:'+r.osm_type+':'+r.osm_id||(p.name||'').trim().toLocaleLowerCase('pt-BR')===normalizedName);
   return '<article class="videocard" style="padding:12px;margin:10px 0"><div class="place-kicker">'+esc(type)+' · OpenStreetMap</div><b>'+esc(name)+'</b><p style="font-size:12px;color:#6a7971;margin:5px 0 9px">'+esc(address)+'</p><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><a href="https://www.openstreetmap.org/'+esc(r.osm_type)+'/'+esc(r.osm_id)+'" target="_blank" rel="noopener" style="font-size:12px;color:#176b52">Ver origem ↗</a><button class="btn primary small" data-action="search-add" data-index="'+i+'" '+(duplicate?'disabled':'')+'>'+(duplicate?'Já está no roteiro':'＋ Adicionar ao roteiro')+'</button></div></article>';
  }).join('');
 }
@@ -286,7 +286,7 @@ async function fetchWikipediaPlace(name){
 async function addSearchResult(index){
  const r=searchResults[Number(index)];if(!r)return;
  const externalRef='osm:'+r.osm_type+':'+r.osm_id;
- if(state.items.some(p=>p.externalRef===externalRef)){alert('Esse lugar já está no seu roteiro.');return;}
+ if(state.items.some(p=>p.externalRef===externalRef||(p.name||'').trim().toLocaleLowerCase('pt-BR')===String(r.name||((r.display_name||'').split(',')[0])||'Local encontrado').trim().toLocaleLowerCase('pt-BR'))){alert('Esse lugar já está no seu roteiro.');return;}
  const day=Number(el('searchDay')?.value||1),name=r.name||((r.display_name||'').split(',')[0])||'Local encontrado';
  const addBtn=document.querySelector('[data-action="search-add"][data-index="'+index+'"]');if(addBtn){addBtn.disabled=true;addBtn.textContent='Buscando informações…';}
  const wiki=await fetchWikipediaPlace(name);
