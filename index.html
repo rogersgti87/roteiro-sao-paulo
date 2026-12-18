@@ -33,7 +33,9 @@
 </div></header>
 <main class="wrap">
 <div class="toolbar">
-<button class="btn primary" data-action="add">＋ Adicionar lugar</button>
+<button class="btn primary" data-action="add">＋ Criar lugar manualmente</button>
+<button class="btn" data-action="search">⌕ Pesquisar lugar</button>
+<button class="btn soft" data-action="account" id="accountButton">☁ Banco de dados</button>
 <button class="btn soft" data-action="save">✓ Salvar roteiro</button>
 <div class="spacer"></div>
 <button class="btn" data-action="export">⇩ Exportar</button>
@@ -48,6 +50,8 @@
 <div class="footer">Fotos ilustrativas de Wikimedia Commons; cada imagem abre sua página de origem e informações de atribuição. Vídeos incorporados são de seus respectivos canais no YouTube. Horários, ingressos, reservas e funcionamento podem mudar: confirme antes de sair. <a href="https://metro.sp.gov.br/sua-viagem/turismetro/" target="_blank" rel="noopener">Dicas oficiais de roteiros pelo metrô</a>.</div>
 </main>
 <div class="modal" id="modal" aria-hidden="true"><div class="modalpanel" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><div class="modalhead"><strong id="modalTitle">Detalhes do lugar</strong><button class="close" data-action="close" aria-label="Fechar">×</button></div><div class="modalcontent" id="modalcontent"></div></div></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="./config.js"></script>
 <script>
 (function(){
 'use strict';
@@ -57,6 +61,9 @@ const DAY_INFO={
  3:{label:'Segunda, 21/12',short:'Seg 21',title:'Parques e arte urbana',subtitle:'Manhã no Ibirapuera e tarde entre os grafites da Vila Madalena.'}
 };
 const STORE_KEY='roteiro-sp-interativo-v2';
+const SEARCH_CACHE_KEY='roteiro-sp-osm-search-cache-v1';
+const cloudConfig=window.ROTEIRO_CONFIG||{};
+let supabaseClient=null,cloudUser=null,cloudConfigured=false,cloudSaveTimer=null,lastOsmRequest=0,searchResults=[];
 function photo(file,caption){return {file:file,caption:caption||'',url:'https://commons.wikimedia.org/wiki/Special:FilePath/'+encodeURIComponent(file)+'?width=1400',source:'https://commons.wikimedia.org/wiki/File:'+encodeURIComponent(file)};}
 function video(id,title){return {id:id,title:title};}
 function videoSearch(term){return {url:'https://www.youtube.com/results?search_query='+encodeURIComponent(term),title:'Ver vídeos sobre '+term};}
@@ -84,12 +91,13 @@ function loadState(){
  state.items=clone(initialItems);
 }
 function saveState(show){
- try{localStorage.setItem(STORE_KEY,JSON.stringify({items:state.items,savedAt:new Date().toISOString()}));el('saveState').innerHTML='<i class="dot"></i> Salvo neste dispositivo';if(show){el('saveState').innerHTML='<i class="dot"></i> Alterações salvas';}}
+ try{localStorage.setItem(STORE_KEY,JSON.stringify({items:state.items,savedAt:new Date().toISOString()}));if(!cloudUser){el('saveState').innerHTML='<i class="dot"></i> Salvo neste dispositivo'+(cloudConfigured?' • conecte sua conta':' • banco não configurado');if(show)el('saveState').innerHTML='<i class="dot"></i> Salvo localmente';}}
  catch(e){el('saveState').textContent='Não foi possível salvar neste navegador';}
+ if(cloudUser&&supabaseClient){el('saveState').innerHTML='<i class="dot" style="background:#d18b37"></i> Sincronizando com o banco…';clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(saveCloudPlan,650);}
 }
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function dayName(d){return DAY_INFO[d]?DAY_INFO[d].short:'Dia '+d;}
-function mapUrl(p){return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent((p.address||p.name)+', São Paulo, Brasil');}
+function mapUrl(p){const q=(p.lat&&p.lon)?(p.lat+','+p.lon):(p.address||p.name)+', São Paulo, Brasil';return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(q);}
 function itemPhoto(p){return p.photos&&p.photos.length?p.photos[0].url:'https://placehold.co/900x520/e6eee8/476653?text='+encodeURIComponent(p.name);}
 function placeCard(p,index,showDay){
  const img=itemPhoto(p);
@@ -155,6 +163,140 @@ function youtubeId(url){let m=url.match(/(?:youtu\.be\/|youtube(?:-nocookie)?\.c
 function removeItem(id){const p=state.items.find(x=>x.id===id);if(!p)return;if(!confirm('Remover "'+p.name+'" do seu roteiro?'))return;state.items=state.items.filter(x=>x.id!==id);saveState(true);render();closeModal();}
 function moveItem(id,day){const p=state.items.find(x=>x.id===id);if(!p)return;p.day=Number(day);saveState(true);render();}
 function reorder(id,delta){const p=state.items.find(x=>x.id===id);if(!p)return;const siblings=state.items.filter(x=>Number(x.day)===Number(p.day));const i=siblings.findIndex(x=>x.id===id),j=i+delta;if(j<0||j>=siblings.length)return;const a=state.items.indexOf(siblings[i]),b=state.items.indexOf(siblings[j]);const tmp=state.items[a];state.items[a]=state.items[b];state.items[b]=tmp;saveState(true);render();}
+
+function updateCloudButton(){
+ const b=el('accountButton');if(!b)return;
+ if(cloudUser){b.textContent='☁ '+(cloudUser.email||'Conta conectada');b.title='Banco de dados conectado';}
+ else{b.textContent=cloudConfigured?'☁ Entrar / sincronizar':'☁ Configurar banco';b.title='Conectar ao banco de dados';}
+}
+function cloudStatus(msg,good){
+ el('saveState').innerHTML=(good?'<i class="dot"></i>':'<i class="dot" style="background:#d18b37"></i>')+esc(msg);
+}
+async function initCloud(){
+ const url=String(cloudConfig.SUPABASE_URL||'').trim(),key=String(cloudConfig.SUPABASE_ANON_KEY||'').trim();
+ cloudConfigured=!!(url&&key&&window.supabase&&window.supabase.createClient);
+ updateCloudButton();
+ if(!cloudConfigured)return;
+ try{
+  supabaseClient=window.supabase.createClient(url,key);
+  const {data,error}=await supabaseClient.auth.getSession();if(error)throw error;
+  cloudUser=data.session&&data.session.user?data.session.user:null;updateCloudButton();
+  if(cloudUser)await loadCloudPlan(cloudUser.id);
+  supabaseClient.auth.onAuthStateChange((event,session)=>{
+   const nextUser=session&&session.user?session.user:null;
+   const nextId=nextUser?nextUser.id:null,oldId=cloudUser?cloudUser.id:null;
+   cloudUser=nextUser;updateCloudButton();
+   if(nextId&&nextId!==oldId){setTimeout(()=>loadCloudPlan(nextId),0);}
+   if(!nextId&&oldId){cloudStatus('Desconectado • cópia local preservada',true);}
+  });
+ }catch(err){console.error(err);cloudStatus('Falha ao iniciar conexão com o banco');}
+}
+async function loadCloudPlan(userId){
+ if(!supabaseClient||!userId)return;
+ cloudStatus('Carregando roteiro da nuvem…',false);
+ try{
+  const {data,error}=await supabaseClient.from('trip_plans').select('plan_data,updated_at').eq('user_id',userId).maybeSingle();
+  if(error)throw error;
+  if(data&&data.plan_data&&Array.isArray(data.plan_data.items)){
+   state.items=data.plan_data.items;state.activeDay='all';
+   localStorage.setItem(STORE_KEY,JSON.stringify({items:state.items,savedAt:data.updated_at||new Date().toISOString()}));
+   render();cloudStatus('Sincronizado com o banco de dados',true);
+  }else{
+   await saveCloudPlan();cloudStatus('Roteiro inicial salvo no banco',true);
+  }
+ }catch(err){console.error(err);cloudStatus('Erro ao carregar banco • confira a configuração SQL',false);alert('Não foi possível carregar o roteiro na nuvem. Confira se executou o arquivo supabase/schema.sql no painel do Supabase. Seus dados locais foram preservados.');}
+}
+async function saveCloudPlan(){
+ if(!supabaseClient||!cloudUser)return;
+ const userId=cloudUser.id;
+ try{
+  const payload={user_id:userId,plan_data:{items:state.items},updated_at:new Date().toISOString()};
+  const {error}=await supabaseClient.from('trip_plans').upsert(payload,{onConflict:'user_id'});
+  if(error)throw error;
+  if(cloudUser&&cloudUser.id===userId)cloudStatus('Salvo no banco de dados',true);
+ }catch(err){console.error(err);cloudStatus('Erro ao sincronizar • cópia local mantida',false);}
+}
+function openAccount(){
+ if(!cloudConfigured){
+  el('modalTitle').textContent='Ativar salvamento na nuvem';
+  el('modalcontent').innerHTML='<div class="videoempty"><b>O site ainda não está conectado a um banco de dados.</b><p>Já preparei a integração com Supabase/PostgreSQL. Falta criar o projeto e informar a URL e a chave pública do Supabase no arquivo <code>config.js</code>.</p><p>1. Crie um projeto gratuito em <a href="https://supabase.com/dashboard" target="_blank" rel="noopener">supabase.com/dashboard</a>.<br>2. Execute o SQL de <code>supabase/schema.sql</code> no SQL Editor.<br>3. Copie a Project URL e a chave publishable (ou anon) para <code>config.js</code> no GitHub.<br>4. Publique novamente. Não use a chave <code>service_role</code> no site.</p><a class="btn primary" href="https://github.com/rogersgti87/roteiro-sao-paulo/blob/main/config.js" target="_blank" rel="noopener">Abrir config.js no GitHub ↗</a> <a class="btn" href="https://github.com/rogersgti87/roteiro-sao-paulo/blob/main/supabase/schema.sql" target="_blank" rel="noopener">Ver SQL do banco ↗</a></div>';
+  showModal();return;
+ }
+ el('modalTitle').textContent='Conta e banco de dados';
+ if(cloudUser){
+  el('modalcontent').innerHTML='<div class="videoempty"><b>Banco conectado</b><p>Conta: '+esc(cloudUser.email||'usuário autenticado')+'</p><p>Seu roteiro é sincronizado automaticamente com o PostgreSQL.</p><button class="btn danger" data-action="signout">Sair da conta</button></div>';
+ }else{
+  el('modalcontent').innerHTML='<p class="formhint">Entre para salvar seu roteiro na nuvem e acessá-lo em outros aparelhos. Você também pode criar uma conta nova.</p><form id="authForm"><div class="formgrid"><div class="field full"><label for="authEmail">E-mail</label><input id="authEmail" type="email" autocomplete="email" required placeholder="voce@exemplo.com"></div><div class="field full"><label for="authPassword">Senha</label><input id="authPassword" type="password" autocomplete="current-password" minlength="8" required placeholder="Mínimo de 8 caracteres"></div></div><div id="authMessage" class="formhint" aria-live="polite"></div><div class="formbuttons"><button class="btn" type="button" data-action="signup">Criar conta</button><button class="btn primary" type="submit">Entrar e sincronizar</button></div></form>';
+  el('authForm').addEventListener('submit',async function(e){e.preventDefault();const email=el('authEmail').value.trim(),password=el('authPassword').value;const msg=el('authMessage');msg.textContent='Entrando…';const {data,error}=await supabaseClient.auth.signInWithPassword({email,password});if(error){msg.textContent=error.message;return;}cloudUser=data.user;updateCloudButton();await loadCloudPlan(cloudUser.id);closeModal();});
+ }
+ showModal();
+}
+async function signUpAccount(){
+ const email=el('authEmail')?.value.trim(),password=el('authPassword')?.value,msg=el('authMessage');
+ if(!email||!password||password.length<8){if(msg)msg.textContent='Informe um e-mail válido e uma senha com pelo menos 8 caracteres.';return;}
+ if(msg)msg.textContent='Criando conta…';
+ const {data,error}=await supabaseClient.auth.signUp({email,password,options:{emailRedirectTo:location.href.split('#')[0]}});
+ if(error){msg.textContent=error.message;return;}
+ if(data.session){cloudUser=data.user;updateCloudButton();await loadCloudPlan(cloudUser.id);closeModal();}
+ else if(msg){msg.textContent='Conta criada. Confira seu e-mail para confirmar o cadastro e depois entre por aqui.';}
+}
+async function signOutAccount(){if(!supabaseClient)return;const {error}=await supabaseClient.auth.signOut();if(error){alert(error.message);return;}cloudUser=null;updateCloudButton();closeModal();cloudStatus('Desconectado • dados locais preservados',true);}
+function openPlaceSearch(){
+ el('modalTitle').textContent='Pesquisar lugar para adicionar';
+ el('modalcontent').innerHTML='<p class="formhint">Pesquise restaurantes, parques, museus, pontos turísticos ou endereços em São Paulo. Os resultados são consultados no OpenStreetMap; confira os dados antes de incluir.</p><form id="placeSearchForm"><div class="formgrid"><div class="field full"><label for="placeQuery">O que deseja encontrar?</label><input id="placeQuery" required minlength="3" placeholder="Ex.: Farol Santander, restaurante japonês, Parque da Água Branca"></div><div class="field"><label for="searchDay">Adicionar em qual dia?</label><select id="searchDay"><option value="1">Sábado, 19/12</option><option value="2">Domingo, 20/12</option><option value="3">Segunda, 21/12</option></select></div><div class="field" style="justify-content:end"><button class="btn primary" type="submit">⌕ Buscar lugares</button></div></div></form><div id="searchMessage" class="formhint" style="margin-top:13px">A busca só é iniciada quando você clicar no botão. Fonte: OpenStreetMap.</div><div id="searchResults"></div><div class="footer">Dados cartográficos © OpenStreetMap contributors · <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">atribuição e licença</a>.</div>';
+ const day=state.activeDay==='all'?1:Number(state.activeDay);el('searchDay').value=String(day);
+ showModal();
+ el('placeSearchForm').addEventListener('submit',async function(e){e.preventDefault();await searchPlaces(el('placeQuery').value.trim());});
+}
+async function searchPlaces(query){
+ const msg=el('searchMessage'),box=el('searchResults');if(!query||query.length<3){msg.textContent='Digite pelo menos 3 caracteres.';return;}
+ msg.textContent='Consultando OpenStreetMap…';box.innerHTML='';
+ const cacheKey=query.toLocaleLowerCase('pt-BR')+'|sao-paulo';
+ try{
+  const cache=JSON.parse(localStorage.getItem(SEARCH_CACHE_KEY)||'{}');
+  if(cache[cacheKey]&&Date.now()-cache[cacheKey].time<7*24*60*60*1000){searchResults=cache[cacheKey].results;renderSearchResults();msg.textContent='Resultados recuperados do cache local. Dados do OpenStreetMap.';return;}
+  const wait=Math.max(0,1150-(Date.now()-lastOsmRequest));if(wait)await new Promise(resolve=>setTimeout(resolve,wait));
+  lastOsmRequest=Date.now();
+  const url='https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&namedetails=1&extratags=1&limit=8&countrycodes=br&q='+encodeURIComponent(query+' São Paulo, Brasil');
+  const response=await fetch(url,{headers:{'Accept':'application/json','Accept-Language':'pt-BR,pt;q=0.9,en;q=0.7'},referrerPolicy:'strict-origin-when-cross-origin'});
+  if(!response.ok)throw new Error('A pesquisa externa retornou HTTP '+response.status);
+  const results=await response.json();searchResults=Array.isArray(results)?results:[];
+  cache[cacheKey]={time:Date.now(),results:searchResults};localStorage.setItem(SEARCH_CACHE_KEY,JSON.stringify(cache));
+  renderSearchResults();msg.textContent=searchResults.length?'Resultados encontrados. Selecione os locais que deseja adicionar.':'Nenhum resultado encontrado. Tente outro nome ou endereço.';
+ }catch(err){console.error(err);msg.textContent='Não foi possível pesquisar agora. Tente novamente mais tarde ou cadastre o local manualmente.';}
+}
+function renderSearchResults(){
+ const box=el('searchResults');if(!box)return;
+ if(!searchResults.length){box.innerHTML='<div class="videoempty">Nenhum lugar encontrado. Tente escrever o nome oficial ou o endereço.</div>';return;}
+ box.innerHTML=searchResults.map((r,i)=>{
+  const name=r.name||((r.display_name||'').split(',')[0])||'Local sem nome';
+  const type=(r.type||r.class||'ponto de interesse').replace(/_/g,' ');
+  const address=r.display_name||'Endereço não informado';
+  const duplicate=state.items.some(p=>p.externalRef==='osm:'+r.osm_type+':'+r.osm_id);
+  return '<article class="videocard" style="padding:12px;margin:10px 0"><div class="place-kicker">'+esc(type)+' · OpenStreetMap</div><b>'+esc(name)+'</b><p style="font-size:12px;color:#6a7971;margin:5px 0 9px">'+esc(address)+'</p><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><a href="https://www.openstreetmap.org/'+esc(r.osm_type)+'/'+esc(r.osm_id)+'" target="_blank" rel="noopener" style="font-size:12px;color:#176b52">Ver origem ↗</a><button class="btn primary small" data-action="search-add" data-index="'+i+'" '+(duplicate?'disabled':'')+'>'+(duplicate?'Já está no roteiro':'＋ Adicionar ao roteiro')+'</button></div></article>';
+ }).join('');
+}
+async function fetchWikipediaPlace(name){
+ try{
+  const url='https://pt.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch='+encodeURIComponent(name+' São Paulo')+'&gsrnamespace=0&gsrlimit=1&prop=extracts|pageimages&exintro=1&explaintext=1&piprop=thumbnail&pithumbsize=900&format=json&origin=*';
+  const res=await fetch(url);if(!res.ok)return null;const data=await res.json();const pages=data.query&&data.query.pages?Object.values(data.query.pages):[];if(!pages.length)return null;
+  const p=pages[0];return {description:(p.extract||'').slice(0,1800),photo:p.thumbnail&&p.thumbnail.source?p.thumbnail.source:null,source:'https://pt.wikipedia.org/wiki/'+encodeURIComponent(p.title||name),title:p.title};
+ }catch(e){return null;}
+}
+async function addSearchResult(index){
+ const r=searchResults[Number(index)];if(!r)return;
+ const externalRef='osm:'+r.osm_type+':'+r.osm_id;
+ if(state.items.some(p=>p.externalRef===externalRef)){alert('Esse lugar já está no seu roteiro.');return;}
+ const day=Number(el('searchDay')?.value||1),name=r.name||((r.display_name||'').split(',')[0])||'Local encontrado';
+ const addBtn=document.querySelector('[data-action="search-add"][data-index="'+index+'"]');if(addBtn){addBtn.disabled=true;addBtn.textContent='Buscando informações…';}
+ const wiki=await fetchWikipediaPlace(name);
+ const category=(r.type||r.class||'Ponto de interesse').replace(/_/g,' ');
+ const videos=[{url:'https://www.youtube.com/results?search_query='+encodeURIComponent(name+' São Paulo passeio'),title:'Pesquisar vídeos sobre '+name}];
+ const photos=wiki&&wiki.photo?[{url:wiki.photo,caption:wiki.title||name,source:wiki.source}]:[];
+ const item={id:'osm-'+r.osm_type+'-'+r.osm_id,externalRef:externalRef,day:day,time:'A definir',name:name,category:category,cost:'Consultar valores',address:r.display_name||name+', São Paulo, SP, Brasil',description:(wiki&&wiki.description)||('Local encontrado no OpenStreetMap. Categoria: '+category+'. Confira os detalhes de funcionamento e visitação antes de ir.'),tip:'Confirme horários, ingressos e regras de visita diretamente com o estabelecimento. Endereço e localização obtidos no OpenStreetMap.',lat:Number(r.lat)||null,lon:Number(r.lon)||null,photos:photos,videos:videos};
+ state.items.push(item);state.activeDay=String(day);saveState(true);render();openDetails(item.id,'photos');
+}
+
 function exportData(){const blob=new Blob([JSON.stringify({version:2,items:state.items},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='meu-roteiro-sao-paulo.json';a.click();URL.revokeObjectURL(url);}
 function importData(){el('importFile').click();}
 el('importFile').addEventListener('change',function(e){const file=e.target.files&&e.target.files[0];if(!file)return;const reader=new FileReader();reader.onload=function(){try{const obj=JSON.parse(reader.result);if(!obj||!Array.isArray(obj.items))throw new Error('Formato inválido');if(!confirm('Importar este roteiro e substituir o que está salvo neste dispositivo?'))return;state.items=obj.items.filter(x=>x&&x.name&&[1,2,3].includes(Number(x.day))).map(x=>({...x,day:Number(x.day),photos:Array.isArray(x.photos)?x.photos:[],videos:Array.isArray(x.videos)?x.videos:[]}));state.activeDay='all';saveState(true);render();alert('Roteiro importado com sucesso.');}catch(err){alert('Não foi possível importar. Verifique se o arquivo JSON foi exportado por este roteiro.');}};reader.readAsText(file);e.target.value='';});
@@ -162,6 +304,11 @@ document.addEventListener('click',function(e){
  const b=e.target.closest('[data-action]');if(!b)return;const action=b.dataset.action;
  if(action==='day'){state.activeDay=b.dataset.day;render();}
  if(action==='add'){openAdd(b.dataset.day);}
+ if(action==='search'){openPlaceSearch();}
+ if(action==='account'){openAccount();}
+ if(action==='search-add'){addSearchResult(b.dataset.index);}
+ if(action==='signup'){signUpAccount();}
+ if(action==='signout'){signOutAccount();}
  if(action==='save'){saveState(true);}
  if(action==='export'){exportData();}
  if(action==='import'){importData();}
@@ -177,7 +324,7 @@ document.addEventListener('click',function(e){
 document.addEventListener('change',function(e){const b=e.target.closest('[data-action="move"]');if(b)moveItem(b.dataset.id,b.value);});
 el('modal').addEventListener('click',function(e){if(e.target===el('modal'))closeModal();});
 document.addEventListener('keydown',function(e){if(e.key==='Escape')closeModal();});
-loadState();render();saveState(false);
+loadState();render();saveState(false);initCloud();updateCloudButton();
 })();
 </script>
 </body></html>
